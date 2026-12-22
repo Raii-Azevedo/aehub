@@ -1,88 +1,56 @@
 # Newsletter "What's New" — setup & go-live
 
 Sends a periodic email with everything created/updated in the HUB in the last
-`NEWSLETTER_PERIOD_DAYS` days (default 15). Reuses the existing `AllowedEmail`
+`NEWSLETTER_PERIOD_DAYS` days (default 15; the scheduled run uses 16). Reuses the existing `AllowedEmail`
 table for recipients — no second user list.
 
 Code: `core/newsletter_utils.py` (data + rendering + sending), `core/management/commands/send_newsletter.py`
 (CLI entrypoint), `core/templates/core/email/newsletter.html` (the email itself).
 
-## 1. Required Railway env vars (for real sending)
+## 1. How it is sent — GitHub Actions
 
-None of these exist yet in the project — you need to add them under the service's
-**Variables** tab for actual emails to go out in production. Until they're set,
-`EMAIL_BACKEND` falls back to Django's console backend (prints the email to the
-Railway logs instead of sending it), so nothing breaks — it just won't deliver.
+The HUB runs on Railway's **Hobby** plan, which blocks outbound SMTP. So the newsletter is
+sent by GitHub Actions (`.github/workflows/newsletter.yml`), which runs the same
+`send_newsletter` command against the HUB database. Railway needs no email variables.
 
-**Important — Railway plan requirement:** Railway blocks outbound SMTP (ports
-25/465/587) on the Free/Trial/Hobby plans to prevent abuse. Gmail SMTP (below) only
-works if the "AEHUB - NewsLetter" service is on Railway's **Pro plan or above**. If it
-fails with `OSError: [Errno 101] Network is unreachable`, that's this restriction —
-not a credentials problem — and the service needs to be upgraded to Pro first.
+### 1.1 Setup
 
-| Variable | Example | Notes |
-|---|---|---|
-| `EMAIL_HOST` | `smtp.gmail.com` | SMTP server. If using Google Workspace, this is usually `smtp.gmail.com` with an **app password**, or your workspace's relay host if IT has one set up. |
-| `EMAIL_PORT` | `587` | |
-| `EMAIL_USE_TLS` | `True` | |
-| `EMAIL_HOST_USER` | `hub@artefact.com` | The sending mailbox. |
-| `EMAIL_HOST_PASSWORD` | *(app password / SMTP credential)* | Never a normal login password — generate an app-specific password. |
-| `DEFAULT_FROM_EMAIL` | `AE Knowledge Hub <hub@artefact.com>` | What recipients see as the sender. |
-| `SITE_URL` | `https://aertefact.up.railway.app` | Already defaults to the current Railway domain — only override if the domain changes. |
+1. **Google App Password**: signed in as `raissa.azevedo@artefact.com`, enable
+   [2-Step Verification](https://myaccount.google.com/security), then create an
+   [App password](https://myaccount.google.com/apppasswords). If the option doesn't appear,
+   Artefact's Workspace admin may have to allow it.
+2. **Public database URL**: Railway → database service → **Variables** →
+   `DATABASE_PUBLIC_URL`. `DATABASE_URL` won't work: its `*.railway.internal` host is only
+   reachable inside Railway.
+3. **GitHub secrets**: repository → **Settings → Secrets and variables → Actions →
+   Secrets → New repository secret**:
 
-### 1.1 Step-by-step using raissa.azevedo@artefact.com as the sender
+   | Secret | Value |
+   |---|---|
+   | `NEWSLETTER_DATABASE_URL` | `DATABASE_PUBLIC_URL` from step 2 |
+   | `EMAIL_HOST_PASSWORD` | App password from step 1 |
 
-1. **Enable 2-Step Verification** (skip if already on): go to
-   [myaccount.google.com/security](https://myaccount.google.com/security), signed in as
-   `raissa.azevedo@artefact.com` → "2-Step Verification" → follow the setup. Google requires
-   this before it will let the account generate an App Password.
-2. **Generate an App Password**: still under Security →
-   [App passwords](https://myaccount.google.com/apppasswords) → name it something like
-   "AE Hub Newsletter" → Google shows a 16-character password once. Copy it — it won't be shown again.
-   - If the "App passwords" option doesn't appear at all, Artefact's Workspace admin has it
-     disabled org-wide for this account and needs to enable it (Admin console → Security →
-     Authentication → App passwords).
-3. **Add the variables in Railway**: open the HUB service → **Variables** tab → add:
-   - `EMAIL_HOST` = `smtp.gmail.com`
-   - `EMAIL_PORT` = `587`
-   - `EMAIL_USE_TLS` = `True`
-   - `EMAIL_HOST_USER` = `raissa.azevedo@artefact.com`
-   - `EMAIL_HOST_PASSWORD` = the 16-character app password from step 2
-   - `DEFAULT_FROM_EMAIL` = `AE Knowledge Hub <raissa.azevedo@artefact.com>`
-   Railway redeploys automatically when variables change.
-4. **Test it**: once redeployed, open a shell on the Railway service (Railway dashboard →
-   service → the "..." menu → shell, or `railway run` locally) and run:
-   ```
-   python manage.py send_newsletter --dry-run
-   ```
-   to confirm it collects data without erroring, then run without `--dry-run` to actually send —
-   with `NEWSLETTER_TEST_MODE` still at its default `True`, it only reaches
-   `raissa.azevedo@artefact.com`, so this is safe to run for real.
-5. **Go live**: once the email arrives and looks right, set `NEWSLETTER_TEST_MODE=False` in
-   Railway to switch to every email in `AllowedEmail`.
+   Never commit these values.
+4. **Push** the workflow to `main`. It only appears in GitHub, and only runs, from there.
+5. **Try it**: **Actions → Newsletter → Run workflow**, first `preview`, then `test`.
+
+| Action | Effect |
+|---|---|
+| `preview` | Collects and renders, sends nothing |
+| `test` | Sends only to `raissa.azevedo@artefact.com`, even after go-live |
+| `send` | Same as the scheduled run: **everyone**, once live |
 
 ## 2. Phase 1 (current state) — test mode
 
-Two variables control who receives the newsletter:
-
-| Variable | Default | Effect |
-|---|---|---|
-| `NEWSLETTER_TEST_MODE` | `True` | While `True`, **only** `NEWSLETTER_TEST_RECIPIENTS` receives the email, no matter how many people are in `AllowedEmail`. |
-| `NEWSLETTER_TEST_RECIPIENTS` | `raissa.azevedo@artefact.com` | Comma-separated list. |
-
-This means right now, with zero extra configuration, the newsletter can only ever
-reach `raissa.azevedo@artefact.com` — exactly as requested for the approval phase.
+Until section 3 is done, every run, scheduled or manual, only reaches
+`raissa.azevedo@artefact.com`. The sender and test recipient are set in the workflow file.
 
 ## 3. Going live to everyone
 
-Once the design/content is approved:
-
-1. In Railway → service Variables, set `NEWSLETTER_TEST_MODE=False`.
-2. That's it — no code change. `_get_recipients()` in `core/newsletter_utils.py`
-   automatically switches to every email in `AllowedEmail` (the exact same table
-   used everywhere else in the HUB: login, roles, ranking, etc.).
-3. To go back to test mode at any point (e.g. testing a template change), just set
-   `NEWSLETTER_TEST_MODE=True` again.
+1. Repository → **Settings → Secrets and variables → Actions → Variables** → create
+   `NEWSLETTER_TEST_MODE` with the value `False`.
+2. From the next scheduled run on, it goes to every email in `AllowedEmail`.
+3. To go back to test mode, delete the variable or set it to `True`.
 
 ## 4. Running it manually
 
@@ -100,39 +68,48 @@ python manage.py send_newsletter --to raissa.azevedo@artefact.com
 python manage.py send_newsletter
 ```
 
-## 5. Scheduling — recurring every 15 days
+## 5. Scheduling — 1st and 16th of every month
 
-Cron (used by Railway's **Cron Schedule** feature, and by most schedulers) is
-calendar-based, not interval-based — there's no native "every 15 days" expression.
-The command itself doesn't care what schedule triggers it: it always looks back
-exactly `NEWSLETTER_PERIOD_DAYS` days from the moment it runs. So the schedule
-just needs to fire roughly every 15 days; the content window is always correct
-regardless of tiny drift.
+The workflow runs at 12:07 UTC (09:07 in São Paulo). GitHub may start it late.
 
-Recommended: in Railway, add a **Cron Schedule** to this service (Settings → Cron
-Schedule) running:
+- The window is 16 days because the 16th → 1st gap is 16 days in 31-day months. An item
+  may occasionally appear in two editions.
+- **Don't use "Re-run jobs" on a live run that failed halfway**: the first recipients would
+  get the email again. Check the sender's Sent folder first.
+- In a **public** repository, GitHub disables schedules after 60 days without repository
+  activity. Re-enable it in the Actions tab.
+- To pause the newsletter: **Actions → Newsletter → "..." → Disable workflow**.
 
-```
-0 9 1,16 * *
-```
+### 5.1 Alternative: Railway Pro
 
-This fires at 09:00 on the 1st and 16th of every month (an interval of 15-16 days,
-close enough that `NEWSLETTER_PERIOD_DAYS=15` never misses anything — a slightly
-generous window is safer than a tight one for a "what's new" digest). The command
-to run is:
+Only if the project moves to Railway Pro. **Disable the GitHub workflow first**, or everyone
+gets the email twice.
 
-```
-python manage.py send_newsletter
-```
+Use a **separate Railway service** for the newsletter ("AEHUB - NewsLetter"), connected
+to the same GitHub repo. **Never set a Cron Schedule on the web service**: Railway cron
+services are expected to run a task and exit, and the web server never exits.
 
-If Railway's plan/setup doesn't support Cron Schedule on this service, the same
-command can run from any external scheduler that can reach the app (a separate tiny
-Railway cron service, GitHub Actions on a schedule hitting a protected endpoint, etc.) —
-nothing in `newsletter_utils.py` depends on how it's triggered.
+In the newsletter service → **Settings**:
 
-`NEWSLETTER_PERIOD_DAYS` is itself an env var, so the lookback window can be tuned
-independently of the trigger schedule (e.g. keep the cron at "1st and 16th" but set
-`NEWSLETTER_PERIOD_DAYS=16` to guarantee zero gap/overlap).
+| Setting | Value |
+|---|---|
+| Custom Start Command | `python manage.py wait_for_db && python manage.py send_newsletter` |
+| Cron Schedule | `0 12 1,16 * *` |
+| Restart Policy | `Never` |
+| Public domain | none |
+
+- Railway cron runs in **UTC**: `0 12` is 09:00 in São Paulo.
+- Restart Policy must be `Never`: if a send fails halfway, a restart would email the
+  first recipients again.
+- Set `NEWSLETTER_PERIOD_DAYS=16`. The 16th → 1st gap is 16 days in 31-day months, so
+  a 15-day window would miss a day. The cost is that an item may occasionally appear twice.
+
+Variables: paste `docs/railway_newsletter_variables.txt` into the newsletter service →
+**Variables** → **Raw Editor**, then fill in `EMAIL_HOST_PASSWORD` in Railway only (never
+commit it). `Postgres` in `DATABASE_URL` must match the name of the database service.
+
+This is configured in the dashboard on purpose: Railway deprecated `railway.json` /
+`railway.toml`, which stop working on 2027-01-01.
 
 ## 6. What counts as "new"
 

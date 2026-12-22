@@ -1,0 +1,69 @@
+# "What's New" newsletter. Setup and go-live: docs/newsletter_setup.md
+name: Newsletter
+
+on:
+  schedule:
+    # UTC. 12:07 UTC = 09:07 in Sao Paulo, on the 1st and 16th of every month.
+    - cron: "7 12 1,16 * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "preview = sends nothing | test = only the test recipient | send = same as the scheduled run"
+        type: choice
+        options: [preview, test, send]
+        default: preview
+
+permissions:
+  contents: read
+
+concurrency:
+  group: newsletter
+  cancel-in-progress: false
+
+jobs:
+  newsletter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: ${{ secrets.NEWSLETTER_DATABASE_URL }}
+      EMAIL_HOST_PASSWORD: ${{ secrets.EMAIL_HOST_PASSWORD }}
+      EMAIL_HOST: smtp.gmail.com
+      EMAIL_PORT: "587"
+      EMAIL_USE_TLS: "True"
+      EMAIL_HOST_USER: raissa.azevedo@artefact.com
+      DEFAULT_FROM_EMAIL: AE Knowledge Hub <raissa.azevedo@artefact.com>
+      SITE_URL: https://aertefact.up.railway.app
+      NEWSLETTER_PERIOD_DAYS: "16"
+      NEWSLETTER_TEST_RECIPIENTS: raissa.azevedo@artefact.com
+      # Stays in test mode unless the repository variable is exactly "False".
+      NEWSLETTER_TEST_MODE: ${{ vars.NEWSLETTER_TEST_MODE == 'False' && 'False' || 'True' }}
+      ACTION: ${{ inputs.action || 'send' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Run newsletter
+        shell: bash
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::Secret NEWSLETTER_DATABASE_URL is missing"; exit 1
+          fi
+          if [ "$ACTION" != "preview" ] && [ -z "$EMAIL_HOST_PASSWORD" ]; then
+            echo "::error::Secret EMAIL_HOST_PASSWORD is missing"; exit 1
+          fi
+
+          args=()
+          case "$ACTION" in
+            preview) args+=(--dry-run) ;;
+            test)    export NEWSLETTER_TEST_MODE=True ;;
+            send)    ;;
+            *)       echo "::error::Unknown action"; exit 1 ;;
+          esac
+
+          python manage.py wait_for_db
+          # The recipient list is removed so email addresses don't end up in the logs.
+          python manage.py send_newsletter "${args[@]}" | sed '/Recipients:/d'
